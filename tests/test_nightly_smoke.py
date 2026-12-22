@@ -30,6 +30,7 @@ def test_nonzero_diagnostic_includes_exit_and_structured_error():
         "code": "upstream_unavailable", "message": "CELLAR unavailable", "details": {}}}
     with pytest.raises(smoke.SmokeFailure) as caught:
         smoke.parse("doctor", completed(1, stderr=json.dumps(error)))
+    assert isinstance(caught.value, smoke.UpstreamUnavailable)
     assert "doctor: exit 1 upstream_unavailable: CELLAR unavailable" in str(caught.value)
 
 
@@ -71,6 +72,7 @@ def test_malformed_success_fields_report_failures_without_crashing(monkeypatch):
 def test_slow_cli_error_reports_elapsed_time_and_keeps_retry_budget(monkeypatch, capsys):
     clock = [0.0]
     timeouts = []
+    sleeps = []
     error = {"schema_version": "1.0", "error": {
         "code": "upstream_unavailable", "message": "CELLAR request failed", "details": {}}}
 
@@ -79,14 +81,24 @@ def test_slow_cli_error_reports_elapsed_time_and_keeps_retry_budget(monkeypatch,
         clock[0] += 65
         return completed(1, stderr=json.dumps(error))
 
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
     monkeypatch.setattr(smoke.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(smoke.time, "sleep", fake_sleep)
     monkeypatch.setattr(smoke.subprocess, "run", slow_error)
     failures = smoke.run_smoke("eurlex")
 
-    assert timeouts == [120] * 7
+    assert timeouts == [120] * 8
+    assert sleeps == [30]
+    assert clock[0] == 550
     assert len(failures) == 7
-    assert "doctor: exit 1 upstream_unavailable: CELLAR request failed (65.0s)" in failures
-    assert "SKIP offline replay: PDF download failed" in capsys.readouterr().out
+    assert "doctor: exit 1 upstream_unavailable: CELLAR request failed (160.0s)" in failures
+    assert "get: exit 1 upstream_unavailable: CELLAR request failed (65.0s)" in failures
+    output = capsys.readouterr().out
+    assert output.count("RETRY ") == 1
+    assert "SKIP offline replay: PDF download failed" in output
 
 
 def test_pdf_timeout_skips_offline_replay_without_hiding_failure(monkeypatch, capsys):
@@ -96,14 +108,127 @@ def test_pdf_timeout_skips_offline_replay_without_hiding_failure(monkeypatch, ca
         commands.append(command)
         if command[1] == "download" and "en" in command:
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-        return completed(1, stderr='{"error":{"code":"upstream_unavailable","message":"CELLAR failed"}}')
+        return completed(1, stderr='{"error":{"code":"parse_error","message":"CELLAR failed"}}')
 
     monkeypatch.setattr(smoke.subprocess, "run", fail_commands)
     failures = smoke.run_smoke("eurlex")
 
     assert any(message.startswith("download en pdf: timeout") for message in failures)
+    assert sum(1 for c in commands if c[1] == "download" and "en" in c) == 1
     assert not any("--cache" in command and "only" in command for command in commands)
     assert "SKIP offline replay: PDF download failed" in capsys.readouterr().out
+
+
+def test_upstream_retry_recovers(monkeypatch, capsys):
+    clock = [0.0]
+    sleeps = []
+    get_commands = []
+    upstream_error = json.dumps({"schema_version": "1.0", "error": {
+        "code": "upstream_unavailable", "message": "CELLAR returned HTTP 504", "details": {}}})
+    nonretryable_error = json.dumps({"schema_version": "1.0", "error": {
+        "code": "parse_error", "message": "fixture", "details": {}}})
+    get_success = json.dumps({
+        "schema_version": "1.0",
+        "data": {"celex": smoke.CELEX, "work": "http://publications.europa.eu/resource/cellar/test"},
+        "source": {},
+        "warnings": [],
+    })
+
+    def run_cmd(command, **kwargs):
+        clock[0] += 1.0
+        if command[1] == "get" and command[2] == smoke.CELEX:
+            get_commands.append(command)
+            if len(get_commands) == 1:
+                return completed(1, stderr=upstream_error)
+            return completed(0, stdout=get_success)
+        return completed(1, stderr=nonretryable_error)
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(smoke.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(smoke.time, "sleep", fake_sleep)
+    monkeypatch.setattr(smoke.subprocess, "run", run_cmd)
+    failures = smoke.run_smoke("eurlex")
+
+    assert len(get_commands) == 2 and get_commands[0] == get_commands[1]
+    assert sleeps == [30]
+    assert not any(message.startswith("get:") for message in failures)
+    output = capsys.readouterr().out
+    assert "RETRY get: exit 1 upstream_unavailable: CELLAR returned HTTP 504 (1.0s) in 30s" in output
+    assert "PASS get 32.0s" in output
+
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr"),
+    [
+        (1, "", json.dumps({"schema_version": "1.0", "error": {
+            "code": "rate_limited", "message": "429", "details": {}}})),
+        (1, "", json.dumps({"schema_version": "1.0", "error": {
+            "code": "download_incomplete", "message": "truncated", "details": {}}})),
+        (1, "", "not-json"),
+        (1, "", "upstream_unavailable plain text"),
+        (1, "partial stdout", json.dumps({"schema_version": "1.0", "error": {
+            "code": "upstream_unavailable", "message": "503", "details": {}}})),
+        (2, "", json.dumps({"schema_version": "1.0", "error": {
+            "code": "upstream_unavailable", "message": "503", "details": {}}})),
+    ],
+)
+def test_nonretryable_errors_fail_immediately(monkeypatch, capsys, code, stdout, stderr):
+    calls = []
+    sleeps = []
+
+    def run_cmd(command, **kwargs):
+        calls.append(command)
+        return completed(code, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(smoke.time, "sleep", sleeps.append)
+    monkeypatch.setattr(smoke.subprocess, "run", run_cmd)
+    failures = smoke.run_smoke("eurlex")
+
+    assert len(calls) == 7
+    assert sleeps == []
+    assert len(failures) == 7
+    assert "RETRY " not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("remaining_after_first", [30, 35])
+def test_retry_respects_remaining_deadline(monkeypatch, remaining_after_first):
+    clock = [0.0]
+    sleeps = []
+    doctor_timeouts = []
+    upstream_error = json.dumps({"schema_version": "1.0", "error": {
+        "code": "upstream_unavailable", "message": "CELLAR returned HTTP 503", "details": {}}})
+    nonretryable_error = json.dumps({"schema_version": "1.0", "error": {
+        "code": "parse_error", "message": "fixture", "details": {}}})
+
+    def run_cmd(command, **kwargs):
+        if command[1] == "doctor":
+            doctor_timeouts.append(kwargs["timeout"])
+            if len(doctor_timeouts) == 1:
+                clock[0] += 100 - remaining_after_first
+            return completed(1, stderr=upstream_error)
+        return completed(1, stderr=nonretryable_error)
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(smoke, "SMOKE_TIMEOUT", 100)
+    monkeypatch.setattr(smoke.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(smoke.time, "sleep", fake_sleep)
+    monkeypatch.setattr(smoke.subprocess, "run", run_cmd)
+    failures = smoke.run_smoke("eurlex")
+
+    if remaining_after_first == 30:
+        assert sleeps == []
+        assert doctor_timeouts == [100]
+        assert "doctor: exit 1 upstream_unavailable: CELLAR returned HTTP 503 (70.0s)" in failures
+    else:
+        assert sleeps == [30]
+        assert doctor_timeouts == [100, 5]
+        assert "doctor: exit 1 upstream_unavailable: CELLAR returned HTTP 503 (95.0s)" in failures
 
 
 def test_overall_deadline_caps_remaining_command_time(monkeypatch):

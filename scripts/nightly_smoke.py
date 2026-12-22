@@ -3,8 +3,9 @@
 import argparse, hashlib, json, os, shutil, subprocess, tempfile, time
 from pathlib import Path
 CELEX, FIELDS = "32016R0679", {"schema_version", "data", "source", "warnings"}
-COMMAND_TIMEOUT, SMOKE_TIMEOUT = 120, 12 * 60
+COMMAND_TIMEOUT, SMOKE_TIMEOUT, RETRY_DELAY = 120, 12 * 60, 30
 class SmokeFailure(Exception): pass
+class UpstreamUnavailable(SmokeFailure): pass
 def require(condition, message):
     if not condition:
         raise SmokeFailure(message)
@@ -22,12 +23,16 @@ def parse(name, result, expected=None):
                 f"{name}: malformed/unexpected error, exit {result.returncode}")
         return body
     if result.returncode:
+        failure = SmokeFailure
         try:
             error = json.loads(result.stderr)["error"]
             detail = f"{error['code']}: {error['message']}"
+            if (result.returncode == 1 and not result.stdout
+                    and error["code"] == "upstream_unavailable"):
+                failure = UpstreamUnavailable
         except (ValueError, KeyError, TypeError):
             detail = result.stderr.strip() or "no error output"
-        raise SmokeFailure(f"{name}: exit {result.returncode} {detail}")
+        raise failure(f"{name}: exit {result.returncode} {detail}")
     require(not result.stderr, f"{name}: unexpected stderr: {result.stderr.strip()}")
     try:
         body = json.loads(result.stdout)
@@ -53,17 +58,31 @@ def verify_artifact(body, language, fmt):
     require(valid, f"download {language} {fmt}: artifact hash/manifest invalid")
     return digest
 def run_smoke(exe):
-    deadline, state, failures = time.monotonic() + SMOKE_TIMEOUT, {}, []
+    deadline, retry_available, state, failures = time.monotonic() + SMOKE_TIMEOUT, True, {}, []
     with tempfile.TemporaryDirectory(prefix="eurlex-smoke-") as temporary:
         root = Path(temporary); env = {**os.environ, "EURLEX_CACHE_DIR": str(root / "cache")}
         def check(name, args, validate=lambda body: None, expected=None):
+            nonlocal retry_available
             started = time.monotonic()
             print(f"START {name}", flush=True)
             try:
-                remaining = deadline - started; require(remaining > 0, f"{name}: overall {SMOKE_TIMEOUT}s timeout")
-                result = subprocess.run([exe, *args], text=True, capture_output=True, env=env,
-                                        timeout=min(COMMAND_TIMEOUT, remaining), check=False)
-                body = parse(name, result, expected); validate(body); state[name] = body
+                while True:
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0, f"{name}: overall {SMOKE_TIMEOUT}s timeout")
+                    result = subprocess.run([exe, *args], text=True, capture_output=True, env=env,
+                                            timeout=min(COMMAND_TIMEOUT, remaining), check=False)
+                    try:
+                        body = parse(name, result, expected)
+                        break
+                    except UpstreamUnavailable as exc:
+                        if (not retry_available or name == "offline replay"
+                                or deadline - time.monotonic() <= RETRY_DELAY):
+                            raise
+                        retry_available = False
+                        note = f"{exc} ({time.monotonic() - started:.1f}s) in {RETRY_DELAY}s"
+                        print("RETRY " + note.replace("\n", " ")[:200], flush=True)
+                        time.sleep(RETRY_DELAY)
+                validate(body); state[name] = body
                 print(f"PASS {name} {time.monotonic() - started:.1f}s", flush=True)
                 return True
             except subprocess.TimeoutExpired:
